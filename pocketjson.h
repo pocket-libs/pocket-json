@@ -228,6 +228,7 @@ PJ_API int pj_parse_double(const char *s, size_t len, double *out);
 #define PJ__IMPLEMENTED
 
 #include <string.h>
+#include <float.h>
 #include <stdlib.h>
 
 #ifndef PJ_MALLOC
@@ -248,6 +249,13 @@ PJ_API int pj_parse_double(const char *s, size_t len, double *out);
 #  define PJ__LIKELY(x)   (x)
 #  define PJ__UNLIKELY(x) (x)
 #  define PJ__INLINE      static inline
+#endif
+
+/* (Clinger's fast path needs each operation rounded once, straight to double:
+ * not so where doubles are computed in extended precision - x87, on 32-bit
+ * x86 - & rounded twice; there, numbers always go the integer-only way) */
+#if defined(FLT_EVAL_METHOD) && FLT_EVAL_METHOD != 0 && FLT_EVAL_METHOD != 1
+#  define PJ__NO_FAST_PATH 1
 #endif
 
 #if !defined(PJ_PORTABLE) && defined(__SIZEOF_INT128__)
@@ -1596,10 +1604,12 @@ static const uint64_t pj__pow5[651][2] = {
  * Numbers: text -> double (Clinger's fast path, then Eisel-Lemire)
  *==========================================================================*/
 
+#ifndef PJ__NO_FAST_PATH
 static const double pj__exact10[23] = {
     1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11,
     1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22
 };
+#endif
 
 /* w * 10^q, w > 0 (Eisel-Lemire): 1 if it's sure - the bits in *out */
 static int pj__eisel_lemire(uint64_t w, int64_t q, uint64_t *out) {
@@ -1845,12 +1855,14 @@ static double pj__slow_double(const char *s, size_t len) {
 static double pj__to_double(uint64_t w, int64_t exp10, int many, int negative, const char *s, size_t len) {
     if (w == 0) return negative ? -0.0 : 0.0;
     /* Clinger: exactly representable mantissa, exact power of ten */
+#ifndef PJ__NO_FAST_PATH
     if (!many && w <= ((uint64_t)1 << 53) && exp10 >= -22 && exp10 <= 22) {
         double d = (double)w;
         if (exp10 < 0) d /= pj__exact10[-exp10];
         else d *= pj__exact10[exp10];
         return negative ? -d : d;
     }
+#endif
     uint64_t bits, bits2;
     pj__eisel_lemire(w, exp10, &bits);
     if (many) {
