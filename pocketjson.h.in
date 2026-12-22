@@ -1,0 +1,1530 @@
+/*
+ * PocketJSON - a small, fast, portable JSON reader & writer in C.
+ * Single header, stb-style.
+ *
+ * Usage:
+ *     #define PJ_IMPLEMENTATION       // in exactly ONE .c file
+ *     #include "pocketjson.h"
+ *
+ * Reading:
+ *     pj_error err;
+ *     pj_doc *doc = pj_parse(text, len, PJ_LENIENT, &err);
+ *     if (!doc) { printf("%s at %zu:%zu\n", err.msg, err.line, err.column); ... }
+ *     const pj_node *root = pj_root(doc);
+ *     for (const pj_node *k = pj_child(root); k; k = pj_next(pj_next(k)))
+ *         ... pj_str(k, NULL) is a key, pj_next(k) its value ...
+ *     pj_free(doc);
+ *
+ * Writing:
+ *     pj_writer w;
+ *     pj_writer_init(&w, 4, 0);           // indent: 0 = everything on one line
+ *     pj_begin_object(&w);
+ *     pj_key(&w, "pi", 2); pj_double(&w, 3.14159);
+ *     pj_end_object(&w);
+ *     size_t n; char *out = pj_writer_finish(&w, &n);   // free() it
+ *
+ * Options (define before including):
+ *     PJ_STATIC           make every function static (single-TU use)
+ *     PJ_PORTABLE         no compiler intrinsics/__int128 (pure C99)
+ *     PJ_MALLOC, PJ_REALLOC, PJ_FREE   the allocator (default: stdlib's)
+ *     PJ_MAX_DEPTH        how deep arrays & objects may nest (default: 1024)
+ *
+ * MIT License
+ * Copyright (c) 2026 Yanis Zafirópulos
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a copy
+ * of this software and associated documentation files (the "Software"), to
+ * deal in the Software without restriction, including without limitation the
+ * rights to use, copy, modify, merge, publish, distribute, sublicense, and/or
+ * sell copies of the Software, and to permit persons to whom the Software is
+ * furnished to do so, subject to the following conditions:
+ *
+ * The above copyright notice and this permission notice shall be included in
+ * all copies or substantial portions of the Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+ * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
+ * IN THE SOFTWARE.
+ */
+
+#ifndef POCKETJSON_H
+#define POCKETJSON_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#define PJ_VERSION "0.1.0"
+
+#ifdef PJ_STATIC
+#  define PJ_API static
+#  define PJ_DEF static
+#else
+#  define PJ_API extern
+#  define PJ_DEF
+#endif
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/*============================================================================
+ * Types
+ *==========================================================================*/
+
+typedef enum pj_type {
+    PJ_NULL = 0,
+    PJ_FALSE,
+    PJ_TRUE,
+    PJ_INT,         /* fits in int64_t: pj_int                                  */
+    PJ_BIGINT,      /* an integer that doesn't: its digits, as written (pj_str) */
+    PJ_FLOAT,       /* pj_float                                                 */
+    PJ_STRING,      /* pj_str (unescaped, NUL-terminated)                       */
+    PJ_ARRAY,       /* pj_len items: pj_child, then pj_next                     */
+    PJ_OBJECT       /* pj_len members: key (a PJ_STRING), then value - & so on  */
+} pj_type;
+
+/* A value in a document. They're laid out one after the other, in the order
+ * they're written: an array's (or object's) children come right after it.
+ * Don't look inside: use the functions below. */
+typedef struct pj_node {
+    uint8_t  type;      /* pj_type                                              */
+    uint8_t  last;      /* the last one in its array/object (or the root)       */
+    uint16_t reserved;
+    uint32_t len;       /* a string's (or bigint's) length; items/members       */
+    union {
+        int64_t     i;
+        double      d;
+        const char *s;
+        size_t      span;   /* an array's/object's: how many nodes, itself too  */
+    } u;
+} pj_node;
+
+typedef struct pj_doc pj_doc;
+
+typedef struct pj_error {
+    const char *msg;    /* NULL: no error                                       */
+    size_t offset;      /* where, in bytes from the start                       */
+    size_t line;        /* ...& as a line & column (from 1)                     */
+    size_t column;
+} pj_error;
+
+/* reading options (or'ed together) */
+enum {
+    PJ_STRICT          = 0,     /* RFC 8259, nothing more                     */
+    PJ_COMMENTS        = 1,     /* // ... & / * ... * /                       */
+    PJ_TRAILING_COMMAS = 2,     /* [1, 2,] & {"a": 1,}                        */
+    PJ_CONTROL_CHARS   = 4,     /* raw tabs, newlines... inside strings       */
+    PJ_LENIENT         = 7      /* all of the above (as Nim's std/json)       */
+};
+
+/* writing options (or'ed together) */
+enum {
+    PJ_W_JS_FLOATS = 1,     /* floats as JavaScript writes them (1e21, no .0):
+                               otherwise, as Nim does (1e+21, 1.0)             */
+    PJ_W_ASCII     = 2,     /* anything past ASCII, as \uXXXX                  */
+    PJ_W_SLASH     = 4      /* / as \/                                         */
+};
+
+/*============================================================================
+ * Reading
+ *==========================================================================*/
+
+/* json: len bytes (or (size_t)-1: up to the NUL). NULL, if it's not valid -
+ * & then, err says why (err may be NULL). The document keeps a copy of json. */
+PJ_API pj_doc *pj_parse(const char *json, size_t len, unsigned flags, pj_error *err);
+
+/* the same - right in json, which is changed (strings are unescaped in place)
+ * & which must outlive the document: json[len] must be readable (e.g. a NUL) */
+PJ_API pj_doc *pj_parse_insitu(char *json, size_t len, unsigned flags, pj_error *err);
+
+PJ_API void pj_free(pj_doc *doc);
+
+PJ_API const pj_node *pj_root(const pj_doc *doc);
+PJ_API size_t pj_node_count(const pj_doc *doc);
+
+PJ_API pj_type     pj_type_of(const pj_node *n);
+PJ_API size_t      pj_len(const pj_node *n);         /* items, members, bytes */
+PJ_API const char *pj_str(const pj_node *n, size_t *len);    /* strings, bigints */
+PJ_API int64_t     pj_int(const pj_node *n);         /* (a float: truncated)   */
+PJ_API double      pj_float(const pj_node *n);       /* (an int too)           */
+PJ_API int         pj_bool(const pj_node *n);
+
+/* the first child of an array/object (NULL: none) - & the one after a node
+ * (NULL: it's the last one) */
+PJ_API const pj_node *pj_child(const pj_node *n);
+PJ_API const pj_node *pj_next(const pj_node *n);
+
+/* an object's member, by key (the last one, if there's more than one) - an
+ * array's item, by index: NULL if there's no such thing */
+PJ_API const pj_node *pj_get(const pj_node *obj, const char *key, size_t keylen);
+PJ_API const pj_node *pj_at(const pj_node *arr, size_t i);
+
+/*============================================================================
+ * Writing
+ *==========================================================================*/
+
+#ifndef PJ_WRITER_DEPTH
+#  define PJ_WRITER_DEPTH 256
+#endif
+
+typedef struct pj_writer {
+    char    *buf;
+    size_t   len, cap;
+    int      indent;        /* 0: on one line                                 */
+    unsigned flags;
+    int      depth;
+    int      failed;        /* out of memory, or nesting too deep             */
+    int      afterKey;
+    uint8_t  first[PJ_WRITER_DEPTH];    /* nothing in it yet, at each depth   */
+} pj_writer;
+
+PJ_API void  pj_writer_init(pj_writer *w, int indent, unsigned flags);
+/* what's been written (NUL-terminated - malloc'ed: free() it) - & the writer
+ * is ready again. NULL: out of memory */
+PJ_API char *pj_writer_finish(pj_writer *w, size_t *len);
+PJ_API void  pj_writer_reset(pj_writer *w);     /* drop it all                */
+
+PJ_API void pj_begin_array(pj_writer *w);
+PJ_API void pj_end_array(pj_writer *w);
+PJ_API void pj_begin_object(pj_writer *w);
+PJ_API void pj_end_object(pj_writer *w);
+PJ_API void pj_key(pj_writer *w, const char *s, size_t len);
+PJ_API void pj_string(pj_writer *w, const char *s, size_t len);
+PJ_API void pj_int64(pj_writer *w, int64_t v);
+PJ_API void pj_uint64(pj_writer *w, uint64_t v);
+PJ_API void pj_double(pj_writer *w, double v);      /* NaN, ±∞: null         */
+PJ_API void pj_bool_value(pj_writer *w, int v);
+PJ_API void pj_null(pj_writer *w);
+PJ_API void pj_raw_value(pj_writer *w, const char *s, size_t len);  /* as is  */
+
+/* a node of a document - with everything in it */
+PJ_API void pj_write_node(pj_writer *w, const pj_node *n);
+
+/* the shortest text that reads back as v - in buf (at least 32 bytes), as
+ * the writer would put it: how many bytes it took */
+PJ_API int pj_format_double(char *buf, double v, unsigned flags);
+
+/* the closest double to the number in s (len bytes: JSON's syntax) */
+PJ_API int pj_parse_double(const char *s, size_t len, double *out);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* POCKETJSON_H */
+
+/*============================================================================
+ *
+ * Implementation
+ *
+ *==========================================================================*/
+
+#if defined(PJ_IMPLEMENTATION) && !defined(PJ__IMPLEMENTED)
+#define PJ__IMPLEMENTED
+
+#include <string.h>
+#include <stdlib.h>
+
+#ifndef PJ_MALLOC
+#  define PJ_MALLOC(n)     malloc(n)
+#  define PJ_REALLOC(p, n) realloc(p, n)
+#  define PJ_FREE(p)       free(p)
+#endif
+
+#ifndef PJ_MAX_DEPTH
+#  define PJ_MAX_DEPTH 1024
+#endif
+
+#if defined(__GNUC__) || defined(__clang__)
+#  define PJ__LIKELY(x)   __builtin_expect(!!(x), 1)
+#  define PJ__UNLIKELY(x) __builtin_expect(!!(x), 0)
+#  define PJ__INLINE      static inline __attribute__((always_inline))
+#else
+#  define PJ__LIKELY(x)   (x)
+#  define PJ__UNLIKELY(x) (x)
+#  define PJ__INLINE      static inline
+#endif
+
+#if !defined(PJ_PORTABLE) && defined(__SIZEOF_INT128__)
+#  define PJ__INT128 1
+#endif
+
+/*----------------------------------------------------------------------------
+ * 64 x 64 -> 128
+ *--------------------------------------------------------------------------*/
+
+typedef struct { uint64_t hi, lo; } pj__u128;
+
+PJ__INLINE pj__u128 pj__mul64(uint64_t a, uint64_t b) {
+    pj__u128 r;
+#ifdef PJ__INT128
+    unsigned __int128 p = (unsigned __int128)a * b;
+    r.hi = (uint64_t)(p >> 64);
+    r.lo = (uint64_t)p;
+#else
+    uint64_t a0 = (uint32_t)a, a1 = a >> 32, b0 = (uint32_t)b, b1 = b >> 32;
+    uint64_t p00 = a0 * b0, p01 = a0 * b1, p10 = a1 * b0, p11 = a1 * b1;
+    uint64_t mid = (p00 >> 32) + (uint32_t)p01 + (uint32_t)p10;
+    r.hi = p11 + (p01 >> 32) + (p10 >> 32) + (mid >> 32);
+    r.lo = (mid << 32) | (uint32_t)p00;
+#endif
+    return r;
+}
+
+PJ__INLINE int pj__clz64(uint64_t x) {
+#if !defined(PJ_PORTABLE) && (defined(__GNUC__) || defined(__clang__))
+    return __builtin_clzll(x);
+#else
+    int n = 0;
+    if (!(x >> 32)) { n += 32; x <<= 32; }
+    if (!(x >> 48)) { n += 16; x <<= 16; }
+    if (!(x >> 56)) { n += 8;  x <<= 8;  }
+    if (!(x >> 60)) { n += 4;  x <<= 4;  }
+    if (!(x >> 62)) { n += 2;  x <<= 2;  }
+    if (!(x >> 63)) { n += 1; }
+    return n;
+#endif
+}
+
+PJ__INLINE double pj__from_bits(uint64_t b) { double d; memcpy(&d, &b, 8); return d; }
+PJ__INLINE uint64_t pj__to_bits(double d) { uint64_t b; memcpy(&b, &d, 8); return b; }
+
+/*----------------------------------------------------------------------------
+ * Tables
+ *--------------------------------------------------------------------------*/
+
+@POW10@
+
+@POW5@
+
+/*============================================================================
+ * Numbers: text -> double (Clinger's fast path, then Eisel-Lemire)
+ *==========================================================================*/
+
+static const double pj__exact10[23] = {
+    1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11,
+    1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22
+};
+
+/* w * 10^q, w > 0 (Eisel-Lemire): 1 if it's sure - the bits in *out */
+static int pj__eisel_lemire(uint64_t w, int64_t q, uint64_t *out) {
+    if (q < -342) { *out = 0; return 1; }
+    if (q > 308) { *out = (uint64_t)0x7FF << 52; return 1; }
+    int lz = pj__clz64(w);
+    w <<= lz;
+    const uint64_t *p = pj__pow5[q + 342];
+    pj__u128 first = pj__mul64(w, p[0]);
+    if ((first.hi & 0x1FF) == 0x1FF) {
+        pj__u128 second = pj__mul64(w, p[1]);
+        first.lo += second.hi;
+        if (second.hi > first.lo) first.hi++;
+    }
+    int upper = (int)(first.hi >> 63);
+    int shift = upper + 9;
+    uint64_t mant = first.hi >> shift;
+    int64_t power2 = ((((152170 + 65536) * q) >> 16) + 63) + upper - lz + 1023;
+    if (power2 <= 0) {
+        if (-power2 + 1 >= 64) { *out = 0; return 1; }
+        mant >>= -power2 + 1;
+        mant += (mant & 1);
+        mant >>= 1;
+        power2 = (mant < ((uint64_t)1 << 52)) ? 0 : 1;
+        *out = ((uint64_t)power2 << 52) | (mant & (((uint64_t)1 << 52) - 1));
+        return 1;
+    }
+    if (first.lo <= 1 && q >= -4 && q <= 23 && (mant & 3) == 1) {
+        if ((mant << shift) == first.hi) mant &= ~(uint64_t)1;
+    }
+    mant += (mant & 1);
+    mant >>= 1;
+    if (mant >= ((uint64_t)2 << 52)) {
+        mant = (uint64_t)1 << 52;
+        power2++;
+    }
+    mant &= ~((uint64_t)1 << 52);
+    if (power2 >= 0x7FF) { *out = (uint64_t)0x7FF << 52; return 1; }
+    *out = ((uint64_t)power2 << 52) | mant;
+    return 1;
+}
+
+/* the slow way, for more than 19 digits that Eisel-Lemire can't settle: big
+ * decimal arithmetic (as Go's strconv, "simple decimal conversion") */
+#define PJ__DEC_DIGITS 800
+typedef struct {
+    int     count;      /* digits                                 */
+    int     point;      /* where the decimal point is             */
+    int     truncated;  /* there were more (non-zero) digits      */
+    uint8_t d[PJ__DEC_DIGITS];
+} pj__decimal;
+
+static void pj__dec_trim(pj__decimal *a) {
+    while (a->count > 0 && a->d[a->count - 1] == 0) a->count--;
+    if (a->count == 0) a->point = 0;
+}
+
+static void pj__dec_rshift(pj__decimal *a, int k) {
+    int r = 0, w = 0;
+    uint64_t n = 0;
+    for (; (n >> k) == 0; r++) {
+        if (r >= a->count) {
+            if (n == 0) { a->count = 0; return; }
+            while ((n >> k) == 0) { n *= 10; r++; }
+            break;
+        }
+        n = n * 10 + a->d[r];
+    }
+    a->point -= r - 1;
+    uint64_t mask = ((uint64_t)1 << k) - 1;
+    for (; r < a->count; r++) {
+        uint64_t c = a->d[r];
+        a->d[w++] = (uint8_t)(n >> k);
+        n = ((n & mask) * 10) + c;
+    }
+    while (n > 0) {
+        uint64_t dig = n >> k;
+        n = (n & mask) * 10;
+        if (w < PJ__DEC_DIGITS) a->d[w++] = (uint8_t)dig;
+        else if (dig > 0) a->truncated = 1;
+    }
+    a->count = w;
+    pj__dec_trim(a);
+}
+
+/* (how many digits a left shift by k adds: 2^k's digits - one less, if a's
+ * digits start below 5^k's - as Go's leftcheats) */
+static int pj__dec_new_digits(const pj__decimal *a, int k) {
+    uint64_t p5 = 1, p2 = (uint64_t)1 << k;
+    int delta = 0;
+    char five[48];
+    int n = 0;
+    while (p2) { delta++; p2 /= 10; }
+    /* 5^k, k <= 60: in decimal, by hand (it doesn't fit 64 bits past 27) */
+    {
+        uint8_t big[48];
+        int len = 1;
+        big[0] = 1;
+        for (int i = 0; i < k; i++) {
+            int carry = 0;
+            for (int j = 0; j < len; j++) {
+                int v = big[j] * 5 + carry;
+                big[j] = (uint8_t)(v % 10);
+                carry = v / 10;
+            }
+            while (carry) { big[len++] = (uint8_t)(carry % 10); carry /= 10; }
+        }
+        for (int j = len - 1; j >= 0; j--) five[n++] = (char)big[j];
+    }
+    (void)p5;
+    for (int i = 0; i < n; i++) {
+        if (i >= a->count) return delta - 1;
+        if (a->d[i] != (uint8_t)five[i]) return a->d[i] < (uint8_t)five[i] ? delta - 1 : delta;
+    }
+    return delta;
+}
+
+static void pj__dec_lshift(pj__decimal *a, int k) {
+    int delta = pj__dec_new_digits(a, k);
+    int r = a->count, w = a->count + delta;
+    uint64_t n = 0;
+    for (r--; r >= 0; r--) {
+        n += (uint64_t)a->d[r] << k;
+        uint64_t quo = n / 10, rem = n - 10 * quo;
+        w--;
+        if (w < PJ__DEC_DIGITS) a->d[w] = (uint8_t)rem;
+        else if (rem != 0) a->truncated = 1;
+        n = quo;
+    }
+    while (n > 0) {
+        uint64_t quo = n / 10, rem = n - 10 * quo;
+        w--;
+        if (w < PJ__DEC_DIGITS) a->d[w] = (uint8_t)rem;
+        else if (rem != 0) a->truncated = 1;
+        n = quo;
+    }
+    a->count += delta;
+    if (a->count > PJ__DEC_DIGITS) a->count = PJ__DEC_DIGITS;
+    a->point += delta;
+    pj__dec_trim(a);
+}
+
+static void pj__dec_shift(pj__decimal *a, int k) {
+    if (a->count == 0) return;
+    if (k > 0) {
+        while (k > 60) { pj__dec_lshift(a, 60); k -= 60; }
+        pj__dec_lshift(a, k);
+    } else if (k < 0) {
+        while (k < -60) { pj__dec_rshift(a, 60); k += 60; }
+        pj__dec_rshift(a, -k);
+    }
+}
+
+static int pj__dec_round_up(const pj__decimal *a, int nd) {
+    if (nd < 0 || nd >= a->count) return 0;
+    if (a->d[nd] == 5 && nd + 1 == a->count) {
+        if (a->truncated) return 1;
+        return nd > 0 && (a->d[nd - 1] % 2) != 0;
+    }
+    return a->d[nd] >= 5;
+}
+
+static uint64_t pj__dec_rounded_int(const pj__decimal *a) {
+    if (a->point > 20) return UINT64_MAX;
+    int i;
+    uint64_t n = 0;
+    for (i = 0; i < a->point && i < a->count; i++) n = n * 10 + a->d[i];
+    for (; i < a->point; i++) n *= 10;
+    if (pj__dec_round_up(a, a->point)) n++;
+    return n;
+}
+
+static uint64_t pj__dec_to_bits(pj__decimal *a, int negative) {
+    static const int powtab[] = {1, 3, 6, 9, 13, 16, 19, 23, 26};
+    int exp = 0;
+    uint64_t mant;
+    if (a->count == 0) return (uint64_t)negative << 63;
+    if (a->point > 310) goto overflow;
+    if (a->point < -330) return (uint64_t)negative << 63;
+    while (a->point > 0) {
+        int n = a->point >= 9 ? 27 : powtab[a->point];
+        pj__dec_shift(a, -n);
+        exp += n;
+    }
+    while (a->point < 0 || (a->point == 0 && a->d[0] < 5)) {
+        int n = -a->point >= 9 ? 27 : powtab[-a->point];
+        pj__dec_shift(a, n);
+        exp -= n;
+    }
+    /* now in [0.5, 1): x * 2^exp - into [1, 2) */
+    exp--;
+    if (exp < -1022) {
+        int n = -1022 - exp;
+        pj__dec_shift(a, -n);
+        exp += n;
+    }
+    if (exp - (-1023) >= 0x7FF) goto overflow;
+    pj__dec_shift(a, 53);
+    mant = pj__dec_rounded_int(a);
+    if (mant == ((uint64_t)2 << 52)) {
+        mant >>= 1;
+        exp++;
+        if (exp - (-1023) >= 0x7FF) goto overflow;
+    }
+    if ((mant & ((uint64_t)1 << 52)) == 0) exp = -1023;
+    return ((uint64_t)negative << 63) | ((uint64_t)(exp + 1023) << 52) | (mant & (((uint64_t)1 << 52) - 1));
+overflow:
+    return ((uint64_t)negative << 63) | ((uint64_t)0x7FF << 52);
+}
+
+static double pj__slow_double(const char *s, size_t len) {
+    pj__decimal a;
+    size_t i = 0;
+    int negative = 0, sawdot = 0, sawdigits = 0;
+    a.count = 0; a.point = 0; a.truncated = 0;
+    if (i < len && s[i] == '-') { negative = 1; i++; }
+    for (; i < len; i++) {
+        char c = s[i];
+        if (c == '.') { sawdot = 1; a.point = a.count; continue; }
+        if (c < '0' || c > '9') break;
+        sawdigits = 1;
+        if (c == '0' && a.count == 0) { a.point--; continue; }
+        if (a.count < PJ__DEC_DIGITS) a.d[a.count++] = (uint8_t)(c - '0');
+        else if (c != '0') a.truncated = 1;
+    }
+    (void)sawdigits;
+    /* (no dot: the point is right after the digits) */
+    if (!sawdot) a.point = a.count;
+    if (i < len && (s[i] == 'e' || s[i] == 'E')) {
+        int eneg = 0;
+        long e = 0;
+        i++;
+        if (i < len && (s[i] == '+' || s[i] == '-')) { eneg = s[i] == '-'; i++; }
+        for (; i < len && s[i] >= '0' && s[i] <= '9'; i++) if (e < 100000) e = e * 10 + (s[i] - '0');
+        a.point += (int)(eneg ? -e : e);
+    }
+    pj__dec_trim(&a);
+    return pj__from_bits(pj__dec_to_bits(&a, negative));
+}
+
+/* w * 10^exp10 (w: the first 19 significant digits - many: there were more;
+ * s: the whole text, for the slow way) */
+static double pj__to_double(uint64_t w, int64_t exp10, int many, int negative, const char *s, size_t len) {
+    if (w == 0) return negative ? -0.0 : 0.0;
+    /* Clinger: exactly representable mantissa, exact power of ten */
+    if (!many && w <= ((uint64_t)1 << 53) && exp10 >= -22 && exp10 <= 22) {
+        double d = (double)w;
+        if (exp10 < 0) d /= pj__exact10[-exp10];
+        else d *= pj__exact10[exp10];
+        return negative ? -d : d;
+    }
+    uint64_t bits, bits2;
+    pj__eisel_lemire(w, exp10, &bits);
+    if (many) {
+        /* (truncated: w & w+1 must agree - or else, the slow way) */
+        pj__eisel_lemire(w + 1, exp10, &bits2);
+        if (bits != bits2) return pj__slow_double(s, len);
+    }
+    return pj__from_bits(bits | ((uint64_t)negative << 63));
+}
+
+/* JSON number syntax in s - mantissa digits (up to 19 kept), exponent */
+PJ_DEF int pj_parse_double(const char *s, size_t len, double *out) {
+    size_t i = 0;
+    int negative = 0;
+    uint64_t w = 0;
+    int digits = 0;         /* significant digits kept in w   */
+    int64_t exp10 = 0;
+    int many = 0;           /* more than 19 significant       */
+    if (i < len && s[i] == '-') { negative = 1; i++; }
+    size_t start = i;
+    while (i < len && s[i] == '0') i++;
+    for (; i < len && s[i] >= '0' && s[i] <= '9'; i++) {
+        if (digits < 19) { w = w * 10 + (uint64_t)(s[i] - '0'); digits++; }
+        else { many = 1; exp10++; }
+    }
+    if (i < len && s[i] == '.') {
+        i++;
+        if (digits == 0) while (i < len && s[i] == '0') { i++; exp10--; }
+        for (; i < len && s[i] >= '0' && s[i] <= '9'; i++) {
+            if (digits < 19) { w = w * 10 + (uint64_t)(s[i] - '0'); digits++; exp10--; }
+            else many = 1;
+        }
+    }
+    if (i == start) return 0;
+    if (i < len && (s[i] == 'e' || s[i] == 'E')) {
+        int eneg = 0;
+        int64_t e = 0;
+        i++;
+        if (i < len && (s[i] == '+' || s[i] == '-')) { eneg = s[i] == '-'; i++; }
+        if (i >= len || s[i] < '0' || s[i] > '9') return 0;
+        for (; i < len && s[i] >= '0' && s[i] <= '9'; i++) if (e < 100000) e = e * 10 + (s[i] - '0');
+        exp10 += eneg ? -e : e;
+    }
+    *out = pj__to_double(w, exp10, many, negative, s, len);
+    return 1;
+}
+
+/*============================================================================
+ * Numbers: double -> shortest text (Schubfach, by Raffaello Giulietti)
+ *==========================================================================*/
+
+PJ__INLINE uint64_t pj__round_to_odd(const uint64_t g[2], uint64_t cp) {
+    pj__u128 x = pj__mul64(g[1], cp);
+    pj__u128 y = pj__mul64(g[0], cp);
+    uint64_t y0 = y.lo + x.hi;
+    uint64_t y1 = y.hi + (y0 < y.lo);
+    return y1 | (y0 > 1);
+}
+
+PJ__INLINE int pj__floor_log2_pow10(int e) { return (e * 1741647) >> 19; }
+PJ__INLINE int pj__floor_log10_pow2(int e) { return (e * 1262611) >> 22; }
+PJ__INLINE int pj__floor_log10_three_quarters_pow2(int e) { return (e * 1262611 - 524031) >> 22; }
+
+/* v's shortest decimal: digits * 10^exp10 (v > 0, finite) */
+static void pj__shortest(uint64_t bits, uint64_t *digits, int *exp10) {
+    uint64_t f = bits & (((uint64_t)1 << 52) - 1);
+    int e = (int)(bits >> 52) & 0x7FF;
+    uint64_t c;
+    int q;
+    if (e == 0) { c = f; q = 1 - 1075; }
+    else { c = f | ((uint64_t)1 << 52); q = e - 1075; }
+
+    /* (an integer, small enough: just that) */
+    if (e != 0 && q <= 0 && q >= -52) {
+        uint64_t m = c >> -q;
+        if ((m << -q) == c) {
+            int k = 0;
+            while (m % 10 == 0) { m /= 10; k++; }
+            *digits = m; *exp10 = k;
+            return;
+        }
+    }
+
+    int even = (c & 1) == 0;
+    int closer = f == 0 && e > 1;
+    uint64_t cbl = 4 * c - 2 + (uint64_t)closer;
+    uint64_t cb = 4 * c;
+    uint64_t cbr = 4 * c + 2;
+    int k = closer ? pj__floor_log10_three_quarters_pow2(q) : pj__floor_log10_pow2(q);
+    int h = q + pj__floor_log2_pow10(-k) + 1;
+    const uint64_t *g = pj__pow10[-k - PJ__POW10_MIN];
+    uint64_t vbl = pj__round_to_odd(g, cbl << h);
+    uint64_t vb = pj__round_to_odd(g, cb << h);
+    uint64_t vbr = pj__round_to_odd(g, cbr << h);
+    uint64_t lower = vbl + !even;
+    uint64_t upper = vbr - !even;
+    uint64_t s = vb / 4;
+    uint64_t d;
+    if (s >= 10) {
+        uint64_t sp = s / 10;
+        int upInside = lower <= 40 * sp;
+        int wpInside = 40 * sp + 40 <= upper;
+        if (upInside != wpInside) {
+            d = sp + (uint64_t)wpInside;
+            k++;
+            goto done;
+        }
+    }
+    {
+        int uInside = lower <= 4 * s;
+        int wInside = 4 * s + 4 <= upper;
+        if (uInside != wInside) { d = s + (uint64_t)wInside; goto done; }
+        uint64_t mid = 4 * s + 2;
+        int roundUp = vb > mid || (vb == mid && (s & 1) != 0);
+        d = s + (uint64_t)roundUp;
+    }
+done:
+    while (d % 10 == 0) { d /= 10; k++; }
+    *digits = d;
+    *exp10 = k;
+}
+
+static const char pj__pairs[201] =
+    "00010203040506070809101112131415161718192021222324252627282930313233343536373839"
+    "40414243444546474849505152535455565758596061626364656667686970717273747576777879"
+    "8081828384858687888990919293949596979899";
+
+/* n's digits, right before end - how many */
+PJ__INLINE int pj__digits_backwards(char *end, uint64_t n) {
+    char *p = end;
+    while (n >= 100) {
+        uint64_t q = n / 100;
+        unsigned r = (unsigned)(n - q * 100);
+        p -= 2;
+        memcpy(p, pj__pairs + 2 * r, 2);
+        n = q;
+    }
+    if (n >= 10) { p -= 2; memcpy(p, pj__pairs + 2 * n, 2); }
+    else *--p = (char)('0' + n);
+    return (int)(end - p);
+}
+
+PJ__INLINE int pj__decimal_length(uint64_t n) {
+    int len = 1;
+    while (n >= 10) { n /= 10; len++; }
+    return len;
+}
+
+PJ_DEF int pj_format_double(char *buf, double v, unsigned flags) {
+    uint64_t bits = pj__to_bits(v);
+    char *p = buf;
+    int js = (flags & PJ_W_JS_FLOATS) != 0;
+    if (((bits >> 52) & 0x7FF) == 0x7FF) { memcpy(buf, "null", 5); return 4; }
+    if (bits >> 63) *p++ = '-';
+    bits &= ~((uint64_t)1 << 63);
+    if (bits == 0) {
+        if (js) { *p++ = '0'; }
+        else { memcpy(p, "0.0", 3); p += 3; }
+        *p = 0;
+        return (int)(p - buf);
+    }
+    uint64_t digits;
+    int k;
+    pj__shortest(bits, &digits, &k);
+    char tmp[24];
+    int n = pj__digits_backwards(tmp + 24, digits);
+    const char *d = tmp + 24 - n;
+    int point = n + k;      /* where the decimal point goes, from d */
+    /* (fixed notation, or with an exponent: as Nim does it - or JavaScript) */
+    int lo = js ? -5 : -6;
+    int hi = js ? 21 : 17;
+    if (point >= lo && point <= hi) {
+        if (point <= 0) {
+            *p++ = '0'; *p++ = '.';
+            for (int i = 0; i < -point; i++) *p++ = '0';
+            memcpy(p, d, (size_t)n); p += n;
+        } else if (point < n) {
+            memcpy(p, d, (size_t)point); p += point;
+            *p++ = '.';
+            memcpy(p, d + point, (size_t)(n - point)); p += n - point;
+        } else {
+            memcpy(p, d, (size_t)n); p += n;
+            for (int i = n; i < point; i++) *p++ = '0';
+            if (!js) { *p++ = '.'; *p++ = '0'; }
+        }
+    } else {
+        *p++ = d[0];
+        if (n > 1) { *p++ = '.'; memcpy(p, d + 1, (size_t)(n - 1)); p += n - 1; }
+        *p++ = 'e';
+        int e = point - 1;
+        if (e < 0) { *p++ = '-'; e = -e; }
+        else *p++ = '+';
+        char eb[8];
+        int en = pj__digits_backwards(eb + 8, (uint64_t)e);
+        memcpy(p, eb + 8 - en, (size_t)en); p += en;
+    }
+    *p = 0;
+    return (int)(p - buf);
+}
+
+/*============================================================================
+ * Reading
+ *==========================================================================*/
+
+struct pj_doc {
+    pj_node *nodes;
+    size_t   count, cap;
+    char    *text;      /* (ours: freed with the document)  */
+    int      ownsText;
+};
+
+typedef struct {
+    size_t   node;      /* where it is, in nodes            */
+    size_t   last;      /* its last child, so far           */
+    uint32_t items;     /* how many, so far                 */
+    int      object;
+} pj__open;
+
+typedef struct {
+    pj_doc     *doc;
+    char       *text;
+    const char *end;
+    unsigned    flags;
+    pj_error   *err;
+    const char *msg;
+    const char *at;
+} pj__parser;
+
+/* (whitespace: space, tab, newline, carriage return) */
+PJ__INLINE int pj__ws(char c) { return c == ' ' || c == '\n' || c == '\r' || c == '\t'; }
+
+PJ__INLINE pj_node *pj__push(pj__parser *P) {
+    pj_doc *d = P->doc;
+    if (PJ__UNLIKELY(d->count == d->cap)) {
+        size_t cap = d->cap ? d->cap * 2 : 256;
+        pj_node *n = (pj_node *)PJ_REALLOC(d->nodes, cap * sizeof(pj_node));
+        if (!n) return NULL;
+        d->nodes = n;
+        d->cap = cap;
+    }
+    return &d->nodes[d->count++];
+}
+
+static char *pj__fail(pj__parser *P, const char *at, const char *msg) {
+    if (!P->msg) { P->msg = msg; P->at = at; }
+    return NULL;
+}
+
+/* whitespace - & comments, if allowed */
+PJ__INLINE char *pj__skip(pj__parser *P, char *p) {
+    for (;;) {
+        while (pj__ws(*p)) p++;
+        if (PJ__LIKELY(*p != '/') || !(P->flags & PJ_COMMENTS)) return p;
+        if (p[1] == '/') {
+            p += 2;
+            while (p < P->end && *p != '\n') p++;
+        } else if (p[1] == '*') {
+            char *start = p;
+            p += 2;
+            while (p + 1 < P->end && !(p[0] == '*' && p[1] == '/')) p++;
+            if (p + 1 >= P->end) return pj__fail(P, start, "unterminated comment");
+            p += 2;
+        } else return p;
+    }
+}
+
+PJ__INLINE int pj__hex(int c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    c |= 0x20;
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    return -1;
+}
+
+PJ__INLINE char *pj__utf8(char *w, uint32_t cp) {
+    if (cp < 0x80) *w++ = (char)cp;
+    else if (cp < 0x800) {
+        *w++ = (char)(0xC0 | (cp >> 6));
+        *w++ = (char)(0x80 | (cp & 0x3F));
+    } else if (cp < 0x10000) {
+        *w++ = (char)(0xE0 | (cp >> 12));
+        *w++ = (char)(0x80 | ((cp >> 6) & 0x3F));
+        *w++ = (char)(0x80 | (cp & 0x3F));
+    } else {
+        *w++ = (char)(0xF0 | (cp >> 18));
+        *w++ = (char)(0x80 | ((cp >> 12) & 0x3F));
+        *w++ = (char)(0x80 | ((cp >> 6) & 0x3F));
+        *w++ = (char)(0x80 | (cp & 0x3F));
+    }
+    return w;
+}
+
+/* (8 bytes at a time: is there a ", a \ or a control character in there?) */
+#define PJ__ONES  0x0101010101010101ULL
+#define PJ__HIGHS 0x8080808080808080ULL
+PJ__INLINE uint64_t pj__special8(uint64_t v) {
+    uint64_t q = v ^ (PJ__ONES * '"');
+    uint64_t b = v ^ (PJ__ONES * '\\');
+    uint64_t z = ((q - PJ__ONES) & ~q) | ((b - PJ__ONES) & ~b) | (v - PJ__ONES * 0x20);
+    return z & ~v & PJ__HIGHS;
+}
+
+PJ__INLINE int pj__special(char c) { return c == '"' || c == '\\' || (uint8_t)c < 0x20; }
+
+/* a string, right after its " - unescaped in place: where it ends, after its
+ * closing " (& its text, from *start, *len bytes, NUL-terminated) */
+static char *pj__string(pj__parser *P, char *p, char **start, size_t *len) {
+    char *r = p, *w;
+    *start = p;
+    /* (most strings: nothing to unescape - just find the end) */
+    for (;;) {
+        while (P->end - r >= 8) {
+            uint64_t v;
+            memcpy(&v, r, 8);
+            if (pj__special8(v)) break;
+            r += 8;
+        }
+        while (r < P->end && !pj__special(*r)) r++;
+        if (r >= P->end) return pj__fail(P, p - 1, "unterminated string");
+        if (*r == '"') { *len = (size_t)(r - p); *r = 0; return r + 1; }
+        if (*r == '\\') break;
+        if (!(P->flags & PJ_CONTROL_CHARS)) return pj__fail(P, r, "control character in a string");
+        r++;
+    }
+    /* escapes: from here on, written behind what's read */
+    w = r;
+    for (;;) {
+        if (r >= P->end) return pj__fail(P, p - 1, "unterminated string");
+        char c = *r;
+        if (c == '"') { *len = (size_t)(w - p); *w = 0; return r + 1; }
+        if (c == '\\') {
+            char e = r[1];
+            r += 2;
+            switch (e) {
+                case '"': *w++ = '"'; break;
+                case '\\': *w++ = '\\'; break;
+                case '/': *w++ = '/'; break;
+                case 'b': *w++ = '\b'; break;
+                case 'f': *w++ = '\f'; break;
+                case 'n': *w++ = '\n'; break;
+                case 'r': *w++ = '\r'; break;
+                case 't': *w++ = '\t'; break;
+                case 'u': {
+                    if (P->end - r < 4) return pj__fail(P, r - 2, "bad \\u escape");
+                    int h0 = pj__hex(r[0]), h1 = pj__hex(r[1]), h2 = pj__hex(r[2]), h3 = pj__hex(r[3]);
+                    if ((h0 | h1 | h2 | h3) < 0) return pj__fail(P, r - 2, "bad \\u escape");
+                    uint32_t cp = (uint32_t)((h0 << 12) | (h1 << 8) | (h2 << 4) | h3);
+                    r += 4;
+                    /* (a surrogate pair: one code point) */
+                    if (cp >= 0xD800 && cp <= 0xDBFF && P->end - r >= 6 && r[0] == '\\' && r[1] == 'u') {
+                        int l0 = pj__hex(r[2]), l1 = pj__hex(r[3]), l2 = pj__hex(r[4]), l3 = pj__hex(r[5]);
+                        if ((l0 | l1 | l2 | l3) >= 0) {
+                            uint32_t lo = (uint32_t)((l0 << 12) | (l1 << 8) | (l2 << 4) | l3);
+                            if (lo >= 0xDC00 && lo <= 0xDFFF) {
+                                cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
+                                r += 6;
+                            }
+                        }
+                    }
+                    w = pj__utf8(w, cp);
+                    break;
+                }
+                default:
+                    return pj__fail(P, r - 2, "bad escape");
+            }
+            continue;
+        }
+        if ((uint8_t)c < 0x20 && !(P->flags & PJ_CONTROL_CHARS))
+            return pj__fail(P, r, "control character in a string");
+        *w++ = c;
+        r++;
+    }
+}
+
+/* a number: its node filled in - where it ends (read once: its syntax &
+ * its value, together) */
+static char *pj__number(pj__parser *P, char *p, pj_node *n) {
+    char *s = p;
+    int negative = 0, digits = 0, many = 0, integer = 1;
+    uint64_t w = 0;
+    int64_t exp10 = 0;
+    if (*p == '-') { negative = 1; p++; }
+    if (*p == '0') {
+        p++;
+    } else if (*p >= '1' && *p <= '9') {
+        do {
+            if (digits < 19) { w = w * 10 + (uint64_t)(*p - '0'); digits++; }
+            else { many = 1; exp10++; }
+            p++;
+        } while (*p >= '0' && *p <= '9');
+    } else return pj__fail(P, s, "bad number");
+    if (*p == '.') {
+        integer = 0;
+        p++;
+        if (*p < '0' || *p > '9') return pj__fail(P, s, "bad number");
+        if (digits == 0) while (*p == '0') { p++; exp10--; }
+        while (*p >= '0' && *p <= '9') {
+            if (digits < 19) { w = w * 10 + (uint64_t)(*p - '0'); digits++; exp10--; }
+            else many = 1;
+            p++;
+        }
+    }
+    if (*p == 'e' || *p == 'E') {
+        int eneg = 0;
+        int64_t e = 0;
+        integer = 0;
+        p++;
+        if (*p == '+' || *p == '-') { eneg = *p == '-'; p++; }
+        if (*p < '0' || *p > '9') return pj__fail(P, s, "bad number");
+        do { if (e < 100000) e = e * 10 + (*p - '0'); p++; } while (*p >= '0' && *p <= '9');
+        exp10 += eneg ? -e : e;
+    }
+    n->len = (uint32_t)(p - s);
+    if (integer) {
+        /* (19 digits at most - all of them in w: does it fit?) */
+        if (!many && (negative ? w <= (uint64_t)1 << 63 : w <= (uint64_t)INT64_MAX)) {
+            n->type = PJ_INT;
+            n->u.i = negative ? (int64_t)(0 - w) : (int64_t)w;
+            return p;
+        }
+        n->type = PJ_BIGINT;
+        n->u.s = s;
+        return p;
+    }
+    n->type = PJ_FLOAT;
+    n->u.d = pj__to_double(w, exp10, many, negative, s, (size_t)(p - s));
+    return p;
+}
+
+static void pj__where(const char *text, const char *at, pj_error *err) {
+    size_t line = 1, col = 1;
+    for (const char *c = text; c < at; c++) {
+        if (*c == '\n') { line++; col = 1; }
+        else if (((uint8_t)*c & 0xC0) != 0x80) col++;
+    }
+    err->offset = (size_t)(at - text);
+    err->line = line;
+    err->column = col;
+}
+
+static pj_doc *pj__run(pj__parser *P) {
+    pj__open stackLocal[64];
+    pj__open *stack = stackLocal;
+    size_t stackCap = 64;
+    int depth = 0;
+    char *p = P->text;
+    pj_node *n;
+
+    p = pj__skip(P, p);
+    if (!p) goto failed;
+
+value:
+    if (!(n = pj__push(P))) { pj__fail(P, p, "out of memory"); goto failed; }
+    n->last = 0;
+    n->reserved = 0;
+    if (depth > 0) stack[depth - 1].last = P->doc->count - 1;
+    switch (*p) {
+        case '"': {
+            char *s;
+            size_t len;
+            p = pj__string(P, p + 1, &s, &len);
+            if (!p) goto failed;
+            n->type = PJ_STRING;
+            n->len = (uint32_t)len;
+            n->u.s = s;
+            break;
+        }
+        case '{':
+        case '[': {
+            int object = *p == '{';
+            if (depth >= PJ_MAX_DEPTH) { pj__fail(P, p, "nested too deep"); goto failed; }
+            if ((size_t)depth == stackCap) {
+                size_t cap = stackCap * 2;
+                pj__open *s = (pj__open *)PJ_MALLOC(cap * sizeof(pj__open));
+                if (!s) { pj__fail(P, p, "out of memory"); goto failed; }
+                memcpy(s, stack, (size_t)depth * sizeof(pj__open));
+                if (stack != stackLocal) PJ_FREE(stack);
+                stack = s;
+                stackCap = cap;
+            }
+            n->type = object ? PJ_OBJECT : PJ_ARRAY;
+            stack[depth].node = P->doc->count - 1;
+            stack[depth].items = 0;
+            stack[depth].last = (size_t)-1;
+            stack[depth].object = object;
+            depth++;
+            p = pj__skip(P, p + 1);
+            if (!p) goto failed;
+            if (*p == (object ? '}' : ']')) goto close;
+            if (object) goto key;
+            goto value;
+        }
+        case 't':
+            if (P->end - p < 4 || memcmp(p, "true", 4) != 0) goto bad;
+            n->type = PJ_TRUE; p += 4; break;
+        case 'f':
+            if (P->end - p < 5 || memcmp(p, "false", 5) != 0) goto bad;
+            n->type = PJ_FALSE; p += 5; break;
+        case 'n':
+            if (P->end - p < 4 || memcmp(p, "null", 4) != 0) goto bad;
+            n->type = PJ_NULL; p += 4; break;
+        case '-': case '0': case '1': case '2': case '3': case '4':
+        case '5': case '6': case '7': case '8': case '9':
+            p = pj__number(P, p, n);
+            if (!p) goto failed;
+            break;
+        default:
+        bad:
+            if (p >= P->end) pj__fail(P, p, "unexpected end");
+            else pj__fail(P, p, "unexpected character");
+            goto failed;
+    }
+
+after:
+    if (depth == 0) {
+        p = pj__skip(P, p);
+        if (!p) goto failed;
+        if (p != P->end) { pj__fail(P, p, "something after the value"); goto failed; }
+        if (stack != stackLocal) PJ_FREE(stack);
+        P->doc->nodes[0].last = 1;
+        return P->doc;
+    }
+    stack[depth - 1].items++;
+    p = pj__skip(P, p);
+    if (!p) goto failed;
+    if (*p == ',') {
+        p = pj__skip(P, p + 1);
+        if (!p) goto failed;
+        if ((P->flags & PJ_TRAILING_COMMAS) && (*p == ']' || *p == '}')) goto close;
+        if (stack[depth - 1].object) goto key;
+        goto value;
+    }
+
+close:
+    if (*p != (stack[depth - 1].object ? '}' : ']')) {
+        if (p >= P->end) pj__fail(P, p, "unexpected end");
+        else pj__fail(P, p, stack[depth - 1].object ? "expected , or }" : "expected , or ]");
+        goto failed;
+    }
+    {
+        depth--;
+        pj_node *c = &P->doc->nodes[stack[depth].node];
+        c->len = stack[depth].items;
+        c->u.span = P->doc->count - stack[depth].node;
+        if (stack[depth].last != (size_t)-1) P->doc->nodes[stack[depth].last].last = 1;
+        p++;
+    }
+    goto after;
+
+key:
+    if (*p != '"') {
+        if (p >= P->end) pj__fail(P, p, "unexpected end");
+        else pj__fail(P, p, "expected a key");
+        goto failed;
+    }
+    if (!(n = pj__push(P))) { pj__fail(P, p, "out of memory"); goto failed; }
+    {
+        char *s;
+        size_t len;
+        p = pj__string(P, p + 1, &s, &len);
+        if (!p) goto failed;
+        n->type = PJ_STRING;
+        n->last = 0;
+        n->reserved = 0;
+        n->len = (uint32_t)len;
+        n->u.s = s;
+    }
+    p = pj__skip(P, p);
+    if (!p) goto failed;
+    if (*p != ':') { pj__fail(P, p, "expected :"); goto failed; }
+    p = pj__skip(P, p + 1);
+    if (!p) goto failed;
+    goto value;
+
+failed:
+    if (stack != stackLocal) PJ_FREE(stack);
+    if (P->err) {
+        P->err->msg = P->msg ? P->msg : "invalid JSON";
+        pj__where(P->text, P->at ? P->at : P->text, P->err);
+    }
+    return NULL;
+}
+
+static pj_doc *pj__parse(char *text, size_t len, int owns, unsigned flags, pj_error *err) {
+    pj__parser P;
+    pj_doc *doc = (pj_doc *)PJ_MALLOC(sizeof(pj_doc));
+    if (!doc) {
+        if (owns) PJ_FREE(text);
+        if (err) { err->msg = "out of memory"; err->offset = 0; err->line = err->column = 1; }
+        return NULL;
+    }
+    doc->count = 0;
+    /* (a guess: one node every 8 bytes or so) */
+    doc->cap = len / 8 + 16;
+    doc->nodes = (pj_node *)PJ_MALLOC(doc->cap * sizeof(pj_node));
+    doc->text = owns ? text : NULL;
+    doc->ownsText = owns;
+    P.doc = doc;
+    P.text = text;
+    P.end = text + len;
+    P.flags = flags;
+    P.err = err;
+    P.msg = NULL;
+    P.at = NULL;
+    if (err) { err->msg = NULL; err->offset = 0; err->line = err->column = 0; }
+    if (!doc->nodes || !pj__run(&P)) {
+        if (!doc->nodes && err) { err->msg = "out of memory"; err->line = err->column = 1; }
+        pj_free(doc);
+        return NULL;
+    }
+    return doc;
+}
+
+PJ_DEF pj_doc *pj_parse(const char *json, size_t len, unsigned flags, pj_error *err) {
+    if (len == (size_t)-1) len = strlen(json);
+    /* (our copy: NUL-terminated - & then some, so that nothing reads past it) */
+    char *text = (char *)PJ_MALLOC(len + 8);
+    if (!text) {
+        if (err) { err->msg = "out of memory"; err->offset = 0; err->line = err->column = 1; }
+        return NULL;
+    }
+    memcpy(text, json, len);
+    memset(text + len, 0, 8);
+    return pj__parse(text, len, 1, flags, err);
+}
+
+PJ_DEF pj_doc *pj_parse_insitu(char *json, size_t len, unsigned flags, pj_error *err) {
+    if (len == (size_t)-1) len = strlen(json);
+    /* (it must end somewhere: its NUL, or whatever's right after - as long as
+     * that's not part of a value; we look past len only to stop) */
+    return pj__parse(json, len, 0, flags, err);
+}
+
+PJ_DEF void pj_free(pj_doc *doc) {
+    if (!doc) return;
+    if (doc->ownsText) PJ_FREE(doc->text);
+    PJ_FREE(doc->nodes);
+    PJ_FREE(doc);
+}
+
+PJ_DEF const pj_node *pj_root(const pj_doc *doc) { return doc && doc->count ? doc->nodes : NULL; }
+PJ_DEF size_t pj_node_count(const pj_doc *doc) { return doc ? doc->count : 0; }
+PJ_DEF pj_type pj_type_of(const pj_node *n) { return n ? (pj_type)n->type : PJ_NULL; }
+PJ_DEF size_t pj_len(const pj_node *n) { return n ? n->len : 0; }
+
+PJ_DEF const char *pj_str(const pj_node *n, size_t *len) {
+    if (!n || (n->type != PJ_STRING && n->type != PJ_BIGINT)) { if (len) *len = 0; return NULL; }
+    if (len) *len = n->len;
+    return n->u.s;
+}
+
+PJ_DEF int64_t pj_int(const pj_node *n) {
+    if (!n) return 0;
+    if (n->type == PJ_INT) return n->u.i;
+    if (n->type == PJ_FLOAT) return (int64_t)n->u.d;
+    return 0;
+}
+
+PJ_DEF double pj_float(const pj_node *n) {
+    if (!n) return 0.0;
+    if (n->type == PJ_FLOAT) return n->u.d;
+    if (n->type == PJ_INT) return (double)n->u.i;
+    if (n->type == PJ_BIGINT) { double d = 0.0; pj_parse_double(n->u.s, n->len, &d); return d; }
+    return 0.0;
+}
+
+PJ_DEF int pj_bool(const pj_node *n) { return n && n->type == PJ_TRUE; }
+
+PJ_DEF const pj_node *pj_child(const pj_node *n) {
+    if (!n || (n->type != PJ_ARRAY && n->type != PJ_OBJECT) || n->len == 0) return NULL;
+    return n + 1;
+}
+
+/* (the node right after n & everything in it) */
+PJ__INLINE const pj_node *pj__after(const pj_node *n) {
+    return (n->type == PJ_ARRAY || n->type == PJ_OBJECT) ? n + n->u.span : n + 1;
+}
+
+PJ_DEF const pj_node *pj_next(const pj_node *n) {
+    if (!n || n->last) return NULL;
+    return pj__after(n);
+}
+
+PJ_DEF const pj_node *pj_get(const pj_node *obj, const char *key, size_t keylen) {
+    if (!obj || obj->type != PJ_OBJECT) return NULL;
+    if (keylen == (size_t)-1) keylen = strlen(key);
+    const pj_node *found = NULL;
+    const pj_node *k = obj + 1;
+    for (uint32_t i = 0; i < obj->len; i++) {
+        const pj_node *v = k + 1;
+        if (k->len == keylen && memcmp(k->u.s, key, keylen) == 0) found = v;
+        k = pj__after(v);
+    }
+    return found;
+}
+
+PJ_DEF const pj_node *pj_at(const pj_node *arr, size_t i) {
+    if (!arr || arr->type != PJ_ARRAY || i >= arr->len) return NULL;
+    const pj_node *c = arr + 1;
+    while (i--) c = pj__after(c);
+    return c;
+}
+
+/*============================================================================
+ * Writing
+ *==========================================================================*/
+
+static int pj__grow(pj_writer *w, size_t more) {
+    if (w->failed) return 0;
+    size_t need = w->len + more + 1;
+    if (need <= w->cap) return 1;
+    size_t cap = w->cap ? w->cap : 256;
+    while (cap < need) cap *= 2;
+    char *b = (char *)PJ_REALLOC(w->buf, cap);
+    if (!b) { w->failed = 1; return 0; }
+    w->buf = b;
+    w->cap = cap;
+    return 1;
+}
+
+#define PJ__ROOM(w, n) (PJ__LIKELY((w)->len + (n) + 1 <= (w)->cap) || pj__grow((w), (n)))
+
+PJ_DEF void pj_writer_init(pj_writer *w, int indent, unsigned flags) {
+    memset(w, 0, sizeof(*w));
+    w->indent = indent < 0 ? 0 : indent;
+    w->flags = flags;
+    w->first[0] = 1;
+}
+
+PJ_DEF void pj_writer_reset(pj_writer *w) {
+    PJ_FREE(w->buf);
+    pj_writer_init(w, w->indent, w->flags);
+}
+
+PJ_DEF char *pj_writer_finish(pj_writer *w, size_t *len) {
+    char *b;
+    if (w->failed || !pj__grow(w, 0)) {
+        PJ_FREE(w->buf);
+        pj_writer_init(w, w->indent, w->flags);
+        if (len) *len = 0;
+        return NULL;
+    }
+    w->buf[w->len] = 0;
+    b = w->buf;
+    if (len) *len = w->len;
+    w->buf = NULL;
+    w->len = w->cap = 0;
+    w->depth = 0;
+    w->afterKey = 0;
+    w->first[0] = 1;
+    return b;
+}
+
+static void pj__newline(pj_writer *w, int depth) {
+    size_t n = 1 + (size_t)depth * (size_t)w->indent;
+    if (!PJ__ROOM(w, n)) return;
+    char *p = w->buf + w->len;
+    *p++ = '\n';
+    memset(p, ' ', n - 1);
+    w->len += n;
+}
+
+/* (before a value - or a key: a comma, & where it goes) */
+PJ__INLINE void pj__before(pj_writer *w) {
+    if (w->afterKey) { w->afterKey = 0; return; }
+    if (w->depth == 0) return;
+    if (!w->first[w->depth]) {
+        if (PJ__ROOM(w, 1)) w->buf[w->len++] = ',';
+    }
+    w->first[w->depth] = 0;
+    if (w->indent) pj__newline(w, w->depth);
+}
+
+static void pj__open_(pj_writer *w, char c) {
+    pj__before(w);
+    if (w->depth + 1 >= PJ_WRITER_DEPTH) { w->failed = 1; return; }
+    if (PJ__ROOM(w, 1)) w->buf[w->len++] = c;
+    w->depth++;
+    w->first[w->depth] = 1;
+}
+
+static void pj__close_(pj_writer *w, char c) {
+    if (w->depth == 0) { w->failed = 1; return; }
+    int empty = w->first[w->depth];
+    w->depth--;
+    if (!empty && w->indent) pj__newline(w, w->depth);
+    if (PJ__ROOM(w, 1)) w->buf[w->len++] = c;
+}
+
+PJ_DEF void pj_begin_array(pj_writer *w) { pj__open_(w, '['); }
+PJ_DEF void pj_end_array(pj_writer *w) { pj__close_(w, ']'); }
+PJ_DEF void pj_begin_object(pj_writer *w) { pj__open_(w, '{'); }
+PJ_DEF void pj_end_object(pj_writer *w) { pj__close_(w, '}'); }
+
+static const char pj__hexdigits[] = "0123456789ABCDEF";
+
+/* (what needs escaping: 0 - nothing; 1 - \uXXXX; else, the letter after \) */
+static const uint8_t pj__controls[32] = {
+    1, 1, 1, 1, 1, 1, 1, 1, 'b', 't', 'n', 1, 'f', 'r', 1, 1,
+    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1
+};
+PJ__INLINE uint8_t pj__escape(uint8_t c) {
+    if (c < 0x20) return pj__controls[c];
+    if (c == '"') return '"';
+    if (c == '\\') return '\\';
+    return 0;
+}
+
+static void pj__quoted(pj_writer *w, const char *s, size_t len) {
+    const uint8_t *p = (const uint8_t *)s, *e = p + len;
+    int ascii = (w->flags & PJ_W_ASCII) != 0;
+    int slash = (w->flags & PJ_W_SLASH) != 0;
+    /* (at most 6 bytes for each one, & the quotes) */
+    if (!PJ__ROOM(w, len + 2)) return;
+    w->buf[w->len++] = '"';
+    while (p < e) {
+        /* (a run with nothing to escape: all at once) */
+        const uint8_t *run = p;
+        if (!ascii && !slash) {
+            while (e - p >= 8) {
+                uint64_t v;
+                memcpy(&v, p, 8);
+                if (pj__special8(v)) break;
+                p += 8;
+            }
+        }
+        while (p < e && !pj__escape(*p) && !(ascii && *p >= 0x80) && !(slash && *p == '/')) p++;
+        if (p > run) {
+            size_t n = (size_t)(p - run);
+            if (!PJ__ROOM(w, n + 1)) return;
+            memcpy(w->buf + w->len, run, n);
+            w->len += n;
+        }
+        if (p >= e) break;
+        uint8_t c = *p;
+        if (!PJ__ROOM(w, 13)) return;
+        char *o = w->buf + w->len;
+        if (c < 0x80) {
+            uint8_t esc = pj__escape(c);
+            if (c == '/') { o[0] = '\\'; o[1] = '/'; w->len += 2; }
+            else if (esc > 1) { o[0] = '\\'; o[1] = (char)esc; w->len += 2; }
+            else {
+                memcpy(o, "\\u00", 4);
+                o[4] = pj__hexdigits[c >> 4];
+                /* (\v: \u000b, as Nim writes it - the rest in capitals) */
+                o[5] = c == 11 ? 'b' : pj__hexdigits[c & 15];
+                w->len += 6;
+            }
+            p++;
+        } else {
+            /* (past ASCII, & asked to: a code point - as \uXXXX, or two) */
+            uint32_t cp;
+            int n = c >= 0xF0 ? 4 : c >= 0xE0 ? 3 : c >= 0xC0 ? 2 : 1;
+            if (e - p < n) n = 1;
+            if (n == 1) cp = 0xFFFD;
+            else if (n == 2) cp = ((uint32_t)(c & 0x1F) << 6) | (p[1] & 0x3F);
+            else if (n == 3) cp = ((uint32_t)(c & 0x0F) << 12) | ((uint32_t)(p[1] & 0x3F) << 6) | (p[2] & 0x3F);
+            else cp = ((uint32_t)(c & 0x07) << 18) | ((uint32_t)(p[1] & 0x3F) << 12) | ((uint32_t)(p[2] & 0x3F) << 6) | (p[3] & 0x3F);
+            p += n;
+            uint32_t units[2];
+            int count = 1;
+            units[0] = cp;
+            if (cp >= 0x10000) {
+                cp -= 0x10000;
+                units[0] = 0xD800 + (cp >> 10);
+                units[1] = 0xDC00 + (cp & 0x3FF);
+                count = 2;
+            }
+            for (int i = 0; i < count; i++) {
+                o[0] = '\\'; o[1] = 'u';
+                o[2] = pj__hexdigits[(units[i] >> 12) & 15];
+                o[3] = pj__hexdigits[(units[i] >> 8) & 15];
+                o[4] = pj__hexdigits[(units[i] >> 4) & 15];
+                o[5] = pj__hexdigits[units[i] & 15];
+                o += 6;
+                w->len += 6;
+            }
+        }
+    }
+    if (PJ__ROOM(w, 1)) w->buf[w->len++] = '"';
+}
+
+PJ_DEF void pj_key(pj_writer *w, const char *s, size_t len) {
+    if (len == (size_t)-1) len = strlen(s);
+    pj__before(w);
+    pj__quoted(w, s, len);
+    if (w->indent) {
+        if (PJ__ROOM(w, 2)) { w->buf[w->len++] = ':'; w->buf[w->len++] = ' '; }
+    } else if (PJ__ROOM(w, 1)) w->buf[w->len++] = ':';
+    w->afterKey = 1;
+}
+
+PJ_DEF void pj_string(pj_writer *w, const char *s, size_t len) {
+    if (len == (size_t)-1) len = strlen(s);
+    pj__before(w);
+    pj__quoted(w, s, len);
+}
+
+PJ_DEF void pj_uint64(pj_writer *w, uint64_t v) {
+    char b[24];
+    pj__before(w);
+    int n = pj__digits_backwards(b + 24, v);
+    if (PJ__ROOM(w, (size_t)n)) { memcpy(w->buf + w->len, b + 24 - n, (size_t)n); w->len += (size_t)n; }
+}
+
+PJ_DEF void pj_int64(pj_writer *w, int64_t v) {
+    char b[24];
+    pj__before(w);
+    uint64_t u = v < 0 ? (uint64_t)0 - (uint64_t)v : (uint64_t)v;
+    int n = pj__digits_backwards(b + 24, u);
+    if (v < 0) b[24 - ++n] = '-';
+    if (PJ__ROOM(w, (size_t)n)) { memcpy(w->buf + w->len, b + 24 - n, (size_t)n); w->len += (size_t)n; }
+}
+
+PJ_DEF void pj_double(pj_writer *w, double v) {
+    pj__before(w);
+    if (!PJ__ROOM(w, 32)) return;
+    w->len += (size_t)pj_format_double(w->buf + w->len, v, w->flags);
+}
+
+PJ_DEF void pj_bool_value(pj_writer *w, int v) {
+    pj__before(w);
+    if (v) { if (PJ__ROOM(w, 4)) { memcpy(w->buf + w->len, "true", 4); w->len += 4; } }
+    else if (PJ__ROOM(w, 5)) { memcpy(w->buf + w->len, "false", 5); w->len += 5; }
+}
+
+PJ_DEF void pj_null(pj_writer *w) {
+    pj__before(w);
+    if (PJ__ROOM(w, 4)) { memcpy(w->buf + w->len, "null", 4); w->len += 4; }
+}
+
+PJ_DEF void pj_raw_value(pj_writer *w, const char *s, size_t len) {
+    if (len == (size_t)-1) len = strlen(s);
+    pj__before(w);
+    if (PJ__ROOM(w, len)) { memcpy(w->buf + w->len, s, len); w->len += len; }
+}
+
+PJ_DEF void pj_write_node(pj_writer *w, const pj_node *n) {
+    if (!n) { pj_null(w); return; }
+    switch (n->type) {
+        case PJ_NULL: pj_null(w); break;
+        case PJ_FALSE: pj_bool_value(w, 0); break;
+        case PJ_TRUE: pj_bool_value(w, 1); break;
+        case PJ_INT: pj_int64(w, n->u.i); break;
+        case PJ_BIGINT: pj_raw_value(w, n->u.s, n->len); break;
+        case PJ_FLOAT: pj_double(w, n->u.d); break;
+        case PJ_STRING: pj_string(w, n->u.s, n->len); break;
+        case PJ_ARRAY: {
+            const pj_node *c = n + 1;
+            pj_begin_array(w);
+            for (uint32_t i = 0; i < n->len; i++) { pj_write_node(w, c); c = pj__after(c); }
+            pj_end_array(w);
+            break;
+        }
+        case PJ_OBJECT: {
+            const pj_node *k = n + 1;
+            pj_begin_object(w);
+            for (uint32_t i = 0; i < n->len; i++) {
+                pj_key(w, k->u.s, k->len);
+                pj_write_node(w, k + 1);
+                k = pj__after(k + 1);
+            }
+            pj_end_object(w);
+            break;
+        }
+    }
+}
+
+#endif /* PJ_IMPLEMENTATION */
