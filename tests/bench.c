@@ -1,4 +1,5 @@
 /* tests/bench.c <file>...: how fast PocketJSON reads & writes them */
+#define _POSIX_C_SOURCE 199309L
 #define PJ_IMPLEMENTATION
 #include "../pocketjson.h"
 #include <stdio.h>

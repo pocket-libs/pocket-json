@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
+#include <math.h>
 
 static int failures = 0;
 #define CHECK(c) do { if (!(c)) { printf("%s:%d: %s\n", __FILE__, __LINE__, #c); failures++; } } while (0)
@@ -109,7 +110,7 @@ int main(void) {
         pj_writer w;
         pj_writer_init(&w, 0, PJ_W_JS_FLOATS | PJ_W_ASCII | PJ_W_SLASH);
         pj_begin_array(&w);
-        pj_double(&w, 1.0); pj_double(&w, 1e21); pj_double(&w, 1e-7); pj_double(&w, 0.0 / 0.0);
+        pj_double(&w, 1.0); pj_double(&w, 1e21); pj_double(&w, 1e-7); pj_double(&w, NAN);
         pj_string(&w, "é😀/", (size_t)-1);
         pj_int64(&w, INT64_MIN); pj_uint64(&w, UINT64_MAX);
         pj_end_array(&w);

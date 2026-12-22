@@ -5,8 +5,9 @@
 <p align="center">
     <b>Small, fast & portable<br>JSON reading & writing, in a single C header</b>
     <br><br>
-    <img src="https://img.shields.io/badge/license-MIT-blue.svg?style=for-the-badge">
+    <img src="https://img.shields.io/github/license/pocket-libs/pocket-json?style=for-the-badge">
     <img src="https://img.shields.io/badge/language-C-6489E2.svg?style=for-the-badge" alt="Language"/>
+    <a href="https://github.com/pocket-libs/pocket-json/actions/workflows/ci.yml" style="text-decoration: none; display: inline-block;"><img src="https://img.shields.io/github/actions/workflow/status/pocket-libs/pocket-json/ci.yml?branch=main&label=tests&style=for-the-badge" alt="Tests"/></a>
 </p>
 
 ---
@@ -21,6 +22,7 @@
 * [What's in it?](#whats-in-it)
 * [How fast is it?](#how-fast-is-it)
 * [Testing](#testing)
+* [Limitations](#limitations)
 * [License](#license)
 
 <!--te-->
@@ -146,10 +148,52 @@ To see for yourself: `python3 tools/gen_bench.py <dir>`, then `make bench FILES=
 
 ### Testing
 
-`make test`: what's valid & what's not, the whole API, and millions of numbers - doubles written and read back (bit for bit, and with as few digits as it takes - checked by brute force), and decimal text read (against `strtod`), halfway cases included. `make test-portable`: the same, without intrinsics, under the address & undefined-behaviour sanitizers.
+```sh
+make test               # everything below
+                        #   api:     what's valid & what's not, the whole API, writing (ASan + UBSan)
+                        #   cxx:     the same, built as C++
+                        #   numbers: doubles written & read back - bit for bit, with as few digits as it
+                        #            takes (checked by brute force) - & decimal text read (vs strtod)
+make test-portable      # the numbers, in pure C99 (PJ_PORTABLE), under ASan + UBSan
+make bench FILES="..."  # reading & writing speed (python3 tools/gen_bench.py <dir> makes some documents)
+make tables             # the header's tables (powers of 10 & 5), generated again
+```
+
+Every push is tested on Linux (amd64 & arm64, GCC & Clang), macOS (arm64 & Intel), Windows (MinGW, and MSVC on amd64 & arm64) and 32-bit Linux. `tools/gen_json.py` makes random documents, to check against other implementations: written back, every one of them is byte for byte what Nim's `std/json` writes.
+
+### Limitations
+
+- The whole document is read into memory: there's no streaming (SAX-style) reader
+- Documents are read-only: to change one, write a new one (`pj_write_node` takes any part of a tree)
+- UTF-8 isn't validated: invalid bytes in strings are kept as they are, and an escaped lone surrogate (`"\ud800"`) becomes its 3-byte encoding (WTF-8) - as Nim's `std/json` does
+- Strings, arrays & objects: up to 4 GB / 2³² items each
+- Integers that don't fit in 64 bits are kept as their digits (`PJ_BIGINT`): turning them into numbers is up to you (e.g. with [PocketBignum](https://github.com/pocket-libs/pocket-bignum))
+- No JSON Pointer, JSON Path or schemas
+
+> [!IMPORTANT]
+> For anything else, have a look at the [open issues](https://github.com/pocket-libs/pocket-json/issues) - or open a new one!
+
+---
 
 ### License
 
 MIT License
-
 Copyright (c) 2026 Yanis Zafirópulos
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to
+deal in the Software without restriction, including without limitation the
+rights to use, copy, modify, merge, publish, distribute, sublicense, and/or
+sell copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in
+all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
+IN THE SOFTWARE.
