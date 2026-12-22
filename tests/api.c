@@ -54,6 +54,8 @@ int main(void) {
         CHECK(pj_parse("{\n  \"a\": [1, 2,\n  x]\n}", (size_t)-1, PJ_STRICT, &e) == NULL);
         CHECK(e.line == 3 && e.column == 3);
         CHECK(e.msg && strcmp(e.msg, "unexpected character") == 0);
+        /* (counted in the text as it was - not as unescaped) */
+        CHECK(pj_parse("[\"a\\nb\\nc\", x]", (size_t)-1, PJ_STRICT, &e) == NULL && e.line == 1 && e.column == 13);
     }
 
     /* the API */

@@ -138,7 +138,8 @@ enum {
 PJ_API pj_doc *pj_parse(const char *json, size_t len, unsigned flags, pj_error *err);
 
 /* the same - right in json, which is changed (strings are unescaped in place)
- * & which must outlive the document: json[len] must be readable (e.g. a NUL) */
+ * & which must outlive the document: json[len] must be readable (e.g. a NUL);
+ * an error's line & column may then be off a bit (its offset is not) */
 PJ_API pj_doc *pj_parse_insitu(char *json, size_t len, unsigned flags, pj_error *err);
 
 PJ_API void pj_free(pj_doc *doc);
@@ -2062,6 +2063,8 @@ typedef struct {
     pj_error   *err;
     const char *msg;
     const char *at;
+    const char *original;   /* (the text as it was - for where an error is:
+                               strings are unescaped in place) */
 } pj__parser;
 
 /* (whitespace: space, tab, newline, carriage return) */
@@ -2413,12 +2416,16 @@ failed:
     if (stack != stackLocal) PJ_FREE(stack);
     if (P->err) {
         P->err->msg = P->msg ? P->msg : "invalid JSON";
-        pj__where(P->text, P->at ? P->at : P->text, P->err);
+        /* (where: counted in the text as it was - or, in place, as it is now) */
+        const char *at = P->at ? P->at : P->text;
+        if (P->original) {
+            pj__where(P->original, P->original + (at - P->text), P->err);
+        } else pj__where(P->text, at, P->err);
     }
     return NULL;
 }
 
-static pj_doc *pj__parse(char *text, size_t len, int owns, unsigned flags, pj_error *err) {
+static pj_doc *pj__parse(char *text, size_t len, int owns, unsigned flags, pj_error *err, const char *original) {
     pj__parser P;
     pj_doc *doc = (pj_doc *)PJ_MALLOC(sizeof(pj_doc));
     if (!doc) {
@@ -2439,6 +2446,7 @@ static pj_doc *pj__parse(char *text, size_t len, int owns, unsigned flags, pj_er
     P.err = err;
     P.msg = NULL;
     P.at = NULL;
+    P.original = original;
     if (err) { err->msg = NULL; err->offset = 0; err->line = err->column = 0; }
     if (!doc->nodes || !pj__run(&P)) {
         if (!doc->nodes && err) { err->msg = "out of memory"; err->line = err->column = 1; }
@@ -2458,14 +2466,14 @@ PJ_DEF pj_doc *pj_parse(const char *json, size_t len, unsigned flags, pj_error *
     }
     memcpy(text, json, len);
     memset(text + len, 0, 8);
-    return pj__parse(text, len, 1, flags, err);
+    return pj__parse(text, len, 1, flags, err, json);
 }
 
 PJ_DEF pj_doc *pj_parse_insitu(char *json, size_t len, unsigned flags, pj_error *err) {
     if (len == (size_t)-1) len = strlen(json);
     /* (it must end somewhere: its NUL, or whatever's right after - as long as
      * that's not part of a value; we look past len only to stop) */
-    return pj__parse(json, len, 0, flags, err);
+    return pj__parse(json, len, 0, flags, err, NULL);
 }
 
 PJ_DEF void pj_free(pj_doc *doc) {
