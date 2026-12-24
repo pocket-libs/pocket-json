@@ -77,7 +77,7 @@ pj_free(doc);
 | `PJ_ARRAY` | `pj_len` items: `pj_child`, then `pj_next` - or `pj_at` |
 | `PJ_OBJECT` | `pj_len` members: `pj_child` (a key), `pj_next` (its value)... - or `pj_get` |
 
-The document keeps its own copy of the text; with `pj_parse_insitu`, it's parsed right in your buffer instead (no copy - strings are unescaped in place).
+The document keeps its own copy of the text; with `pj_parse_insitu`, it's parsed right in your buffer instead (no copy - strings are unescaped in place; the byte right after it must be yours, too).
 
 #### Writing
 
@@ -118,7 +118,7 @@ Writing (or'ed together):
 | `PJ_W_ASCII` | anything past ASCII, as `\uXXXX` |
 | `PJ_W_SLASH` | `/` as `\/` |
 
-At compile time: `PJ_STATIC` (everything `static`), `PJ_PORTABLE` (no intrinsics, no `__int128`), `PJ_MALLOC`/`PJ_REALLOC`/`PJ_FREE`, `PJ_MAX_DEPTH` (default: 1024).
+At compile time: `PJ_STATIC` (everything `static`), `PJ_PORTABLE` (no intrinsics, no `__int128`), `PJ_MALLOC`/`PJ_REALLOC`/`PJ_FREE`, `PJ_MAX_DEPTH` (default: 1024), `PJ_WRITER_DEPTH` (default: 1025: as deep as that).
 
 ### What's in it?
 
