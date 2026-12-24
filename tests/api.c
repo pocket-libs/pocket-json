@@ -99,6 +99,43 @@ int main(void) {
         pj_free(d);
     }
 
+    /* ...just a part of something longer: nothing past it counts, or changes */
+    {
+        char lines[] = "[1]\n[2]", digits[] = "12345", open[] = "[1 ]";
+        pj_doc *d = pj_parse_insitu(lines, 3, PJ_STRICT, NULL);
+        CHECK(d && pj_len(pj_root(d)) == 1 && strcmp(lines, "[1]\n[2]") == 0);
+        pj_free(d);
+        d = pj_parse_insitu(digits, 3, PJ_STRICT, NULL);
+        CHECK(d && pj_int(pj_root(d)) == 123 && strcmp(digits, "12345") == 0);
+        pj_free(d);
+        CHECK(pj_parse_insitu(open, 3, PJ_STRICT, NULL) == NULL && strcmp(open, "[1 ]") == 0);
+    }
+    /* floats, as integers: the closest one, if they don't fit */
+    {
+        pj_doc *d = pj_parse("[1e300, -1e300, -2.9, 9223372036854775807.0]", (size_t)-1, PJ_STRICT, NULL);
+        const pj_node *r = pj_root(d);
+        CHECK(pj_int(pj_at(r, 0)) == INT64_MAX && pj_int(pj_at(r, 1)) == INT64_MIN);
+        CHECK(pj_int(pj_at(r, 2)) == -2 && pj_int(pj_at(r, 3)) == INT64_MAX);
+        pj_free(d);
+    }
+    /* more digits than the slow way keeps: before the point, or after it */
+    {
+        static char s[3000];
+        for (int zeros = 700; zeros < 1200; zeros += 50) {
+            double v = 0;
+            /* (2^53 + 1, a tie - & a bit more, that far away) */
+            int n = snprintf(s, sizeof s, "9007199254740993.");
+            memset(s + n, '0', (size_t)zeros); n += zeros;
+            strcpy(s + n, "1");
+            CHECK(pj_parse_double(s, strlen(s), &v) && v == 9007199254740994.0);
+            /* (the same, times 10^zeros - & back) */
+            n = snprintf(s, sizeof s, "9007199254740993");
+            memset(s + n, '0', (size_t)zeros); n += zeros;
+            snprintf(s + n, sizeof s - (size_t)n, "1e-%d", zeros + 1);
+            CHECK(pj_parse_double(s, strlen(s), &v) && v == 9007199254740994.0);
+        }
+    }
+
     /* writing */
     {
         char *o = roundtrip("{\"a\": [1, {}, []], \"b\": {\"c\": \"x\\u000by\"}}", 2);
@@ -118,6 +155,25 @@ int main(void) {
         CHECK(o && strcmp(o, "[1,1e+21,1e-7,null,\"\\u00E9\\uD83D\\uDE00\\/\",-9223372036854775808,18446744073709551615]") == 0);
         if (o && failures) printf("%s\n", o);
         free(o);
+    }
+    /* as ASCII, what's not UTF-8: U+FFFD - & what's after it, still there */
+    {
+        pj_writer w;
+        pj_writer_init(&w, 0, PJ_W_ASCII);
+        pj_string(&w, "caf\xe9 \"x \xf0\x9f\x98 \xf7\xbf\xbf\xbf.", (size_t)-1);
+        char *o = pj_writer_finish(&w, NULL);
+        CHECK(o && strcmp(o, "\"caf\\uFFFD \\\"x \\uFFFD\\uFFFD\\uFFFD \\uFFFD\\uFFFD\\uFFFD\\uFFFD.\"") == 0);
+        free(o);
+    }
+    /* as deep as it can be read: it can be written, too */
+    {
+        size_t n = 1024;
+        char *deep = (char *)malloc(2 * n + 1);
+        memset(deep, '[', n); memset(deep + n, ']', n); deep[2 * n] = 0;
+        char *o = roundtrip(deep, 0);
+        CHECK(o && strcmp(o, deep) == 0);
+        free(o);
+        free(deep);
     }
     /* deep nesting: refused past PJ_MAX_DEPTH, not a crash */
     {

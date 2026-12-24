@@ -28,6 +28,8 @@
  *     PJ_PORTABLE         no compiler intrinsics/__int128 (pure C99)
  *     PJ_MALLOC, PJ_REALLOC, PJ_FREE   the allocator (default: stdlib's)
  *     PJ_MAX_DEPTH        how deep arrays & objects may nest (default: 1024)
+ *     PJ_WRITER_DEPTH     ...when writing, plus one (default: 1025) - if defined,
+ *                         the same everywhere: it's in pj_writer
  *
  * MIT License
  * Copyright (c) 2026 Yanis Zafirópulos
@@ -138,7 +140,8 @@ enum {
 PJ_API pj_doc *pj_parse(const char *json, size_t len, unsigned flags, pj_error *err);
 
 /* the same - right in json, which is changed (strings are unescaped in place)
- * & which must outlive the document: json[len] must be readable (e.g. a NUL);
+ * & which must outlive the document: json[len] must be there, & writable (it's
+ * a NUL, for a while: then, what it was);
  * an error's line & column may then be off a bit (its offset is not) */
 PJ_API pj_doc *pj_parse_insitu(char *json, size_t len, unsigned flags, pj_error *err);
 
@@ -150,7 +153,7 @@ PJ_API size_t pj_node_count(const pj_doc *doc);
 PJ_API pj_type     pj_type_of(const pj_node *n);
 PJ_API size_t      pj_len(const pj_node *n);         /* items, members, bytes */
 PJ_API const char *pj_str(const pj_node *n, size_t *len);    /* strings, bigints */
-PJ_API int64_t     pj_int(const pj_node *n);         /* (a float: truncated)   */
+PJ_API int64_t     pj_int(const pj_node *n);         /* (a float: truncated; if it's too large, the closest one) */
 PJ_API double      pj_float(const pj_node *n);       /* (an int too)           */
 PJ_API int         pj_bool(const pj_node *n);
 
@@ -169,7 +172,7 @@ PJ_API const pj_node *pj_at(const pj_node *arr, size_t i);
  *==========================================================================*/
 
 #ifndef PJ_WRITER_DEPTH
-#  define PJ_WRITER_DEPTH 256
+#  define PJ_WRITER_DEPTH 1025
 #endif
 
 typedef struct pj_writer {
@@ -1823,21 +1826,21 @@ overflow:
 static double pj__slow_double(const char *s, size_t len) {
     pj__decimal a;
     size_t i = 0;
-    int negative = 0, sawdot = 0, sawdigits = 0;
+    int negative = 0, sawdot = 0;
+    int whole = 0;          /* how many digits, so far - kept or not */
     a.count = 0; a.point = 0; a.truncated = 0;
     if (i < len && s[i] == '-') { negative = 1; i++; }
     for (; i < len; i++) {
         char c = s[i];
-        if (c == '.') { sawdot = 1; a.point = a.count; continue; }
+        if (c == '.') { sawdot = 1; a.point = whole; continue; }
         if (c < '0' || c > '9') break;
-        sawdigits = 1;
         if (c == '0' && a.count == 0) { a.point--; continue; }
+        if (whole < 0x3FFFFFFF) whole++;
         if (a.count < PJ__DEC_DIGITS) a.d[a.count++] = (uint8_t)(c - '0');
         else if (c != '0') a.truncated = 1;
     }
-    (void)sawdigits;
     /* (no dot: the point is right after the digits) */
-    if (!sawdot) a.point = a.count;
+    if (!sawdot) a.point = whole;
     if (i < len && (s[i] == 'e' || s[i] == 'E')) {
         int eneg = 0;
         long e = 0;
@@ -2497,9 +2500,12 @@ PJ_DEF pj_doc *pj_parse(const char *json, size_t len, unsigned flags, pj_error *
 
 PJ_DEF pj_doc *pj_parse_insitu(char *json, size_t len, unsigned flags, pj_error *err) {
     if (len == (size_t)-1) len = strlen(json);
-    /* (it must end somewhere: its NUL, or whatever's right after - as long as
-     * that's not part of a value; we look past len only to stop) */
-    return pj__parse(json, len, 0, flags, err, NULL);
+    /* (it must end somewhere: whatever's right after may look like more of it) */
+    char after = json[len];
+    json[len] = 0;
+    pj_doc *doc = pj__parse(json, len, 0, flags, err, NULL);
+    json[len] = after;
+    return doc;
 }
 
 PJ_DEF void pj_free(pj_doc *doc) {
@@ -2523,7 +2529,11 @@ PJ_DEF const char *pj_str(const pj_node *n, size_t *len) {
 PJ_DEF int64_t pj_int(const pj_node *n) {
     if (!n) return 0;
     if (n->type == PJ_INT) return n->u.i;
-    if (n->type == PJ_FLOAT) return (int64_t)n->u.d;
+    if (n->type == PJ_FLOAT) {
+        if (n->u.d >= 9223372036854775808.0) return INT64_MAX;
+        if (n->u.d <= -9223372036854775808.0) return INT64_MIN;
+        return (int64_t)n->u.d;
+    }
     return 0;
 }
 
@@ -2722,11 +2732,14 @@ static void pj__quoted(pj_writer *w, const char *s, size_t len) {
             /* (past ASCII, & asked to: a code point - as \uXXXX, or two) */
             uint32_t cp;
             int n = c >= 0xF0 ? 4 : c >= 0xE0 ? 3 : c >= 0xC0 ? 2 : 1;
-            if (e - p < n) n = 1;
+            /* (broken: U+FFFD, for that byte only) */
+            if (e - p < n || c > 0xF4) n = 1;
+            for (int i = 1; i < n; i++) if ((p[i] & 0xC0) != 0x80) n = 1;
             if (n == 1) cp = 0xFFFD;
             else if (n == 2) cp = ((uint32_t)(c & 0x1F) << 6) | (p[1] & 0x3F);
             else if (n == 3) cp = ((uint32_t)(c & 0x0F) << 12) | ((uint32_t)(p[1] & 0x3F) << 6) | (p[2] & 0x3F);
             else cp = ((uint32_t)(c & 0x07) << 18) | ((uint32_t)(p[1] & 0x3F) << 12) | ((uint32_t)(p[2] & 0x3F) << 6) | (p[3] & 0x3F);
+            if (cp > 0x10FFFF) { cp = 0xFFFD; n = 1; }
             p += n;
             uint32_t units[2];
             int count = 1;
